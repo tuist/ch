@@ -257,17 +257,8 @@ defimpl DBConnection.Query, for: Ch.Query do
         when response: Mint.Types.status() | Mint.Types.headers() | binary
   def decode(%Query{command: :insert}, responses, _opts) do
     [_status, headers | _data] = responses
-
-    num_rows =
-      if summary = get_header(headers, "x-clickhouse-summary") do
-        summary = Jason.decode!(summary)
-
-        if written_rows = Map.get(summary, "written_rows") do
-          String.to_integer(written_rows)
-        end
-      end
-
-    %Result{num_rows: num_rows, rows: nil, command: :insert, headers: headers}
+    # ClickHouse returns 0 in x-clickhouse-summary.written_rows anyway
+    %Result{num_rows: 0, rows: nil, command: :insert, headers: headers}
   end
 
   def decode(%Query{decode: false, command: command}, responses, _opts) when is_list(responses) do
