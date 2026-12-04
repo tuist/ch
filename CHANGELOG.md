@@ -1,5 +1,66 @@
 # Changelog
 
+## Unreleased
+
+- RowBinary: truncate NaiveDateTime resulting from DateTime64: https://github.com/plausible/ch/pull/297
+
+## 0.7.1 (2026-01-15)
+
+> [!WARNING]
+> This version drops Elixir v1.14 support
+
+- fix Elixir 1.20 pin warnings https://github.com/plausible/ch/pull/293
+- fix negative integer parsing in Enum8 and Enum16 types https://github.com/plausible/ch/pull/295
+
+## 0.7.0 (2026-01-13)
+
+- use `disconnect_and_retry` (added in DBConnection v2.9.0) instead of `disconnect` for connection errors https://github.com/plausible/ch/pull/292
+
+## 0.6.2 (2026-01-03)
+
+- added support for `multipart/form-data` in queries: https://github.com/plausible/ch/pull/290 -- which allows bypassing URL length limits sometimes imposed by reverse proxies when sending queries with many parameters.
+  
+  ⚠️ This is currently **opt-in** per query ⚠️
+  
+  Global support for the entire connection pool is planned for a future release.
+
+  **Usage**
+  
+  Pass `multipart: true` in the options list for `Ch.query/4`
+
+  ```elixir
+  # Example usage
+  Ch.query(pool, "SELECT {a:String}, {b:String}", %{"a" => "A", "b" => "B"}, multipart: true)
+  ```
+
+  <details>
+  <summary>View raw request format reference</summary>
+
+  ```http
+  POST / HTTP/1.1
+  content-length: 387
+  host: localhost:8123
+  user-agent: ch/0.6.2-dev
+  x-clickhouse-format: RowBinaryWithNamesAndTypes
+  content-type: multipart/form-data; boundary="ChFormBoundaryZZlfchKTcd8ToWjEvn66i3lAxNJ_T9dw"
+
+  --ChFormBoundaryZZlfchKTcd8ToWjEvn66i3lAxNJ_T9dw
+  content-disposition: form-data; name="param_a"
+
+  A
+  --ChFormBoundaryZZlfchKTcd8ToWjEvn66i3lAxNJ_T9dw
+  content-disposition: form-data; name="param_b"
+
+  B
+  --ChFormBoundaryZZlfchKTcd8ToWjEvn66i3lAxNJ_T9dw
+  content-disposition: form-data; name="query"
+
+  select {a:String}, {b:String}
+  --ChFormBoundaryZZlfchKTcd8ToWjEvn66i3lAxNJ_T9dw--
+  ```
+
+  </details>
+
 ## 0.6.1 (2025-12-04)
 
 - handle disconnect during stream https://github.com/plausible/ch/pull/283

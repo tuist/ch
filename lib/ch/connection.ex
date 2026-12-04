@@ -6,13 +6,34 @@ defmodule Ch.Connection do
   alias Mint.HTTP1, as: HTTP
 
   @user_agent "ch/" <> Mix.Project.config()[:version]
+  @default_session_timeout 300
+  @session_id_key :session_id
+  @session_timeout_key :session_timeout
+  @transaction_status_key :transaction_status
 
   @typep conn :: HTTP.t()
 
   @impl true
   @spec connect([Ch.start_option()]) :: {:ok, conn} | {:error, Error.t() | Mint.Types.error()}
   def connect(opts) do
-    with {:ok, conn} <- do_connect(opts) do
+    opts = put_default_session_opts(opts)
+    scheme = String.to_existing_atom(opts[:scheme] || "http")
+    address = opts[:hostname] || "localhost"
+    port = opts[:port] || 8123
+    mint_opts = [mode: :passive] ++ Keyword.take(opts, [:hostname, :transport_opts])
+
+    with {:ok, conn} <- HTTP.connect(scheme, address, port, mint_opts) do
+      conn =
+        conn
+        |> HTTP.put_private(:timeout, opts[:timeout] || :timer.seconds(15))
+        |> maybe_put_private(:database, opts[:database])
+        |> maybe_put_private(:username, opts[:username])
+        |> maybe_put_private(:password, opts[:password])
+        |> maybe_put_private(:settings, opts[:settings])
+        |> maybe_put_private(@session_id_key, opts[@session_id_key])
+        |> maybe_put_private(@session_timeout_key, opts[@session_timeout_key])
+        |> put_transaction_status(:idle)
+
       handshake = Query.build("select 1, version()")
       params = DBConnection.Query.encode(handshake, _params = [], _opts = [])
 
@@ -44,11 +65,13 @@ defmodule Ch.Connection do
           {:ok, _conn} = HTTP.close(conn)
           {:error, reason}
 
-        {:disconnect, reason, conn} ->
+        {disconnect, reason, conn} when disconnect in [:disconnect, :disconnect_and_retry] ->
           {:ok, _conn} = HTTP.close(conn)
           {:error, reason}
       end
     end
+  catch
+    _kind, reason -> {:error, reason}
   end
 
   defp parse_version(version) do
@@ -65,7 +88,6 @@ defmodule Ch.Connection do
   @impl true
   @spec ping(conn) :: {:ok, conn} | {:disconnect, Mint.Types.error() | Error.t(), conn}
   def ping(conn) do
-    conn = maybe_reconnect(conn)
     headers = [{"user-agent", @user_agent}]
 
     case request(conn, "GET", "/ping", headers, _body = "", _opts = []) do
@@ -79,17 +101,53 @@ defmodule Ch.Connection do
   @spec checkout(conn) :: {:ok, conn}
   def checkout(conn), do: {:ok, conn}
 
-  # we "support" these four tx callbacks for Repo.checkout
-  # even though ClickHouse doesn't support txs
+  @impl true
+  def handle_begin(opts, conn) do
+    case {Keyword.get(opts, :mode, :transaction), transaction_status(conn)} do
+      {:transaction, :idle} ->
+        execute_transaction_command("BEGIN TRANSACTION", :transaction, conn)
+
+      {:transaction, status} when status in [:transaction, :error] ->
+        {:error, Error.exception("nested transactions are not supported"), conn}
+
+      {:savepoint, _status} ->
+        {:error, Error.exception("savepoints are not supported"), conn}
+    end
+  end
 
   @impl true
-  def handle_begin(_opts, conn), do: {:ok, %{}, conn}
+  def handle_commit(opts, conn) do
+    case {Keyword.get(opts, :mode, :transaction), transaction_status(conn)} do
+      {:transaction, :transaction} ->
+        execute_transaction_command("COMMIT", :idle, conn)
+
+      {:transaction, :error} ->
+        {:error, conn}
+
+      {:transaction, :idle} ->
+        {:idle, conn}
+
+      {:savepoint, _status} ->
+        {:error, Error.exception("savepoints are not supported"), conn}
+    end
+  end
+
   @impl true
-  def handle_commit(_opts, conn), do: {:ok, %{}, conn}
+  def handle_rollback(opts, conn) do
+    case {Keyword.get(opts, :mode, :transaction), transaction_status(conn)} do
+      {:transaction, status} when status in [:transaction, :error] ->
+        execute_transaction_command("ROLLBACK", :idle, conn)
+
+      {:transaction, :idle} ->
+        {:idle, conn}
+
+      {:savepoint, _status} ->
+        {:error, Error.exception("savepoints are not supported"), conn}
+    end
+  end
+
   @impl true
-  def handle_rollback(_opts, conn), do: {:ok, %{}, conn}
-  @impl true
-  def handle_status(_opts, conn), do: {:idle, conn}
+  def handle_status(_opts, conn), do: {transaction_status(conn), conn}
 
   @impl true
   def handle_prepare(_query, _opts, conn) do
@@ -103,7 +161,6 @@ defmodule Ch.Connection do
 
   @impl true
   def handle_declare(query, params, opts, conn) do
-    conn = maybe_reconnect(conn)
     %Query{command: command, decode: decode} = query
     {query_params, extra_headers, body} = params
 
@@ -123,6 +180,9 @@ defmodule Ch.Connection do
       }
 
       {:ok, query, result, {conn, reader}}
+    else
+      {:error, _reason, _conn} = client_error -> client_error
+      {:disconnect, reason, conn} -> {:disconnect_and_retry, reason, conn}
     end
   end
 
@@ -267,7 +327,6 @@ defmodule Ch.Connection do
 
   @impl true
   def handle_execute(%Query{} = query, {:stream, params}, opts, conn) do
-    conn = maybe_reconnect(conn)
     {query_params, extra_headers, body} = params
 
     path = path(conn, query_params, opts)
@@ -276,7 +335,7 @@ defmodule Ch.Connection do
     with {:ok, conn, ref} <- send_request(conn, "POST", path, headers, :stream) do
       case HTTP.stream_request_body(conn, ref, body) do
         {:ok, conn} -> {:ok, query, ref, conn}
-        {:error, conn, reason} -> {:disconnect, reason, conn}
+        {:error, conn, reason} -> {:disconnect_and_retry, reason, conn}
       end
     end
   end
@@ -295,12 +354,11 @@ defmodule Ch.Connection do
         end
 
       {:error, conn, reason} ->
-        {:disconnect, reason, conn}
+        {:disconnect_and_retry, reason, conn}
     end
   end
 
   def handle_execute(%Query{command: :insert} = query, params, opts, conn) do
-    conn = maybe_reconnect(conn)
     {query_params, extra_headers, body} = params
 
     path = path(conn, query_params, opts)
@@ -313,20 +371,23 @@ defmodule Ch.Connection do
         request(conn, "POST", path, headers, body, opts)
       end
 
-    with {:ok, conn, responses} <- result do
-      {:ok, query, responses, conn}
+    case result do
+      {:ok, conn, responses} -> {:ok, query, responses, conn}
+      {:error, _reason, _conn} = client_error -> client_error
+      {:disconnect, reason, conn} -> {:disconnect_and_retry, reason, conn}
     end
   end
 
   def handle_execute(query, params, opts, conn) do
-    conn = maybe_reconnect(conn)
     {query_params, extra_headers, body} = params
 
     path = path(conn, query_params, opts)
     headers = headers(conn, extra_headers, opts)
 
-    with {:ok, conn, responses} <- request(conn, "POST", path, headers, body, opts) do
-      {:ok, query, responses, conn}
+    case request(conn, "POST", path, headers, body, opts) do
+      {:ok, conn, responses} -> {:ok, query, responses, conn}
+      {:error, _reason, _conn} = client_error -> client_error
+      {:disconnect, reason, conn} -> {:disconnect_and_retry, reason, conn}
     end
   end
 
@@ -407,6 +468,13 @@ defmodule Ch.Connection do
               String.to_integer(code)
             end
 
+          conn =
+            if transaction_status(conn) == :transaction do
+              put_transaction_status(conn, :error)
+            else
+              conn
+            end
+
           {:error, Error.exception(code: code, message: message), conn}
       end
     end
@@ -457,7 +525,10 @@ defmodule Ch.Connection do
   end
 
   defp get_opts_or_private(conn, opts, key) do
-    Keyword.get(opts, key) || HTTP.get_private(conn, key)
+    case Keyword.fetch(opts, key) do
+      {:ok, value} -> value
+      :error -> HTTP.get_private(conn, key)
+    end
   end
 
   defp maybe_put_new_header(headers, _name, _no_value = nil), do: headers
@@ -479,51 +550,72 @@ defmodule Ch.Connection do
 
   defp path(conn, query_params, opts) do
     settings = settings(conn, opts)
-    "/?" <> URI.encode_query(settings ++ query_params)
+    "/?" <> URI.encode_query(settings ++ session_query_params(conn, opts) ++ query_params)
   end
 
-  # If the http connection was closed by the server, attempt to
-  # reconnect once. If the re-connect failed, return the old
-  # connection and let the error bubble up to the caller.
-  defp maybe_reconnect(conn) do
-    if HTTP.open?(conn) do
-      conn
+  defp execute_transaction_command(statement, next_status, conn) do
+    opts = session_opts(conn)
+
+    case request(conn, "POST", path(conn, [], opts), headers(conn, [], opts), statement, opts) do
+      {:ok, conn, _responses} ->
+        {:ok, %{}, put_transaction_status(conn, next_status)}
+
+      {:error, error, conn} ->
+        {:error, error, conn}
+
+      {:disconnect, reason, conn} ->
+        {:disconnect, reason, conn}
+    end
+  end
+
+  defp session_query_params(conn, opts) do
+    if transaction_status(conn) != :idle or
+         Keyword.has_key?(opts, @session_id_key) or
+         Keyword.has_key?(opts, @session_timeout_key) do
+      session_id = get_opts_or_private(conn, opts, @session_id_key)
+      session_timeout = get_opts_or_private(conn, opts, @session_timeout_key)
+
+      []
+      |> maybe_put_query_param("session_id", session_id)
+      |> maybe_put_query_param("session_timeout", session_timeout)
     else
-      opts = HTTP.get_private(conn, :connect_options)
-
-      with {:ok, new_conn} <- do_connect(opts) do
-        Logger.warning(
-          "The connection was closed by the server; a new connection has been successfully reestablished."
-        )
-
-        # copy settings that are set dynamically (e.g. json as text) over to the new connection
-        maybe_put_private(new_conn, :settings, HTTP.get_private(conn, :settings))
-      else
-        _ -> conn
-      end
+      []
     end
   end
 
-  defp do_connect(opts) do
-    scheme = String.to_existing_atom(opts[:scheme] || "http")
-    address = opts[:hostname] || "localhost"
-    port = opts[:port] || 8123
-    mint_opts = [mode: :passive] ++ Keyword.take(opts, [:hostname, :transport_opts])
+  defp maybe_put_query_param(params, _key, nil), do: params
+  defp maybe_put_query_param(params, key, value), do: [{key, value} | params]
 
-    with {:ok, conn} <- HTTP.connect(scheme, address, port, mint_opts) do
-      conn =
-        conn
-        |> HTTP.put_private(:timeout, opts[:timeout] || :timer.seconds(15))
-        |> maybe_put_private(:database, opts[:database])
-        |> maybe_put_private(:username, opts[:username])
-        |> maybe_put_private(:password, opts[:password])
-        |> maybe_put_private(:settings, opts[:settings])
-        |> maybe_put_private(:connect_options, opts)
+  defp transaction_status(conn) do
+    HTTP.get_private(conn, @transaction_status_key, :idle)
+  end
 
-      {:ok, conn}
+  defp put_transaction_status(conn, status) do
+    HTTP.put_private(conn, @transaction_status_key, status)
+  end
+
+  defp new_session_id do
+    "ch_" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+  end
+
+  defp put_default_session_opts(opts) do
+    opts
+    |> Keyword.put_new(@session_timeout_key, @default_session_timeout)
+    |> put_default_session_id()
+  end
+
+  defp put_default_session_id(opts) do
+    case Keyword.has_key?(opts, @session_id_key) do
+      true -> opts
+      false -> Keyword.put(opts, @session_id_key, new_session_id())
     end
-  catch
-    _kind, reason -> {:error, reason}
+  end
+
+  defp session_opts(conn) do
+    [
+      session_id: HTTP.get_private(conn, @session_id_key),
+      session_timeout: HTTP.get_private(conn, @session_timeout_key)
+    ]
   end
 
   @server_display_name_key :server_display_name

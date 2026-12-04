@@ -2,20 +2,22 @@ defmodule Ch.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/plausible/ch"
-  @version "0.6.1"
+  @version "0.7.1"
 
   def project do
     [
       app: :ch,
       version: @version,
-      elixir: "~> 1.14",
+      elixir: "~> 1.15",
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
       name: "Ch",
       description: "HTTP ClickHouse driver for Elixir",
       docs: docs(),
       package: package(),
-      source_url: @source_url
+      source_url: @source_url,
+      dialyzer: [plt_local_path: "plts", plt_core_path: "plts"],
+      test_coverage: [tool: ExCoveralls, ignore_modules: [Ch.Test]]
     ]
   end
 
@@ -23,6 +25,18 @@ defmodule Ch.MixProject do
   def application do
     [
       extra_applications: [:logger | extra_applications(Mix.env())]
+    ]
+  end
+
+  def cli do
+    [
+      preferred_envs: [
+        coveralls: :test,
+        "coveralls.detail": :test,
+        "coveralls.json": :test,
+        "coveralls.html": :test,
+        "coveralls.github": :test
+      ]
     ]
   end
 
@@ -38,14 +52,15 @@ defmodule Ch.MixProject do
   defp deps do
     [
       {:mint, "~> 1.0"},
-      {:db_connection, "~> 2.0"},
+      {:db_connection, "~> 2.9.0"},
       {:jason, "~> 1.0"},
       {:decimal, "~> 2.0"},
       {:ecto, "~> 3.13.0", optional: true},
       {:benchee, "~> 1.0", only: [:bench]},
-      {:dialyxir, "~> 1.0", only: [:dev], runtime: false},
+      {:dialyxir, "~> 1.0", only: [:dev, :test], runtime: false},
       {:ex_doc, ">= 0.0.0", only: :docs},
-      {:tz, "~> 0.28.1", only: [:test]}
+      {:tz, "~> 0.28.1", only: [:test]},
+      {:excoveralls, "~> 0.18.5", only: :test}
     ]
   end
 

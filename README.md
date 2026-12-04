@@ -2,6 +2,8 @@
 
 [![Documentation badge](https://img.shields.io/badge/Documentation-ff69b4)](https://hexdocs.pm/ch)
 [![Hex.pm badge](https://img.shields.io/badge/Package%20on%20hex.pm-informational)](https://hex.pm/packages/ch)
+[![Coveralls](https://img.shields.io/coverallsCoverage/github/plausible/ch?branch=master&style=flat&label=Coverage)](https://coveralls.io/github/plausible/ch?branch=master)
+
 
 Minimal HTTP [ClickHouse](https://clickhouse.com) client for Elixir.
 
@@ -21,7 +23,7 @@ Your ideas are welcome [here.](https://github.com/plausible/ch/issues/82)
 ```elixir
 defp deps do
   [
-    {:ch, "~> 0.6.0"}
+    {:ch, "~> 0.7.0"}
   ]
 end
 ```
@@ -66,6 +68,28 @@ Note on datetime encoding in query parameters:
 
 - `%NaiveDateTime{}` is encoded as text to make it assume the column's or ClickHouse server's timezone
 - `%DateTime{}` is encoded as unix timestamp and is treated as UTC timestamp by ClickHouse
+
+#### Select rows (lots of params, reverse proxy)
+
+> [!NOTE]
+>
+> Support for multipart requests was added in `v0.6.2`
+
+For queries with many parameters the resulting URL can become too long for some reverse proxies, resulting in a `414 Request-URI Too Large` error.
+
+To avoid this, you can use the `multipart: true` option to send the query and parameters in the request body.
+
+```elixir
+{:ok, pid} = Ch.start_link()
+
+# Moves parameters from the URL to a multipart/form-data body
+%Ch.Result{rows: [[[1, 2, 3 | _rest]]]} =
+  Ch.query!(pid, "SELECT {ids:Array(UInt64)}", %{"ids" => Enum.to_list(1..10_000)}, multipart: true)
+```
+
+> [!NOTE]
+>
+> `multipart: true` is currently required on each individual query. Support for pool-wide configuration is planned for a future release.
 
 #### Insert rows
 

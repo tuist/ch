@@ -1,8 +1,25 @@
 defmodule Ch.Query do
   @moduledoc "Query struct wrapping the SQL statement."
-  defstruct [:statement, :command, :encode, :decode]
+  defstruct [:statement, :command, :encode, :decode, :multipart]
 
-  @type t :: %__MODULE__{statement: iodata, command: command, encode: boolean, decode: boolean}
+  @typedoc """
+  The Query struct.
+
+  ## Fields
+
+    * `:statement` - The SQL statement to be executed (as `t:iodata/0`).
+    * `:command` - The detected or enforced SQL command type (e.g., `:select`, `:insert`).
+    * `:encode` - Whether to encode parameters (defaults to `true`).
+    * `:decode` - Whether to decode the response (defaults to `true`).
+    * `:multipart` - Whether to use `multipart/form-data` for the request (defaults to `false`).
+  """
+  @type t :: %__MODULE__{
+          statement: iodata,
+          command: command,
+          encode: boolean,
+          decode: boolean,
+          multipart: boolean
+        }
 
   @doc false
   @spec build(iodata, [Ch.query_option()]) :: t
@@ -10,7 +27,15 @@ defmodule Ch.Query do
     command = Keyword.get(opts, :command) || extract_command(statement)
     encode = Keyword.get(opts, :encode, true)
     decode = Keyword.get(opts, :decode, true)
-    %__MODULE__{statement: statement, command: command, encode: encode, decode: decode}
+    multipart = Keyword.get(opts, :multipart, false)
+
+    %__MODULE__{
+      statement: statement,
+      command: command,
+      encode: encode,
+      decode: decode,
+      multipart: multipart
+    }
   end
 
   statements = [
@@ -51,6 +76,12 @@ defmodule Ch.Query do
     |> Enum.map(fn {_, command} -> command end)
     |> Enum.reduce(&{:|, [], [&1, &2]})
 
+  @typedoc """
+  Atom representing the type of SQL command.
+
+  Derived automatically from the start of the SQL statement (e.g., `"SELECT ..."` -> `:select`),
+  or provided explicitly via options.
+  """
   @type command :: unquote(command_union)
 
   defp extract_command(statement)
@@ -72,6 +103,7 @@ defmodule Ch.Query do
 end
 
 defimpl DBConnection.Query, for: Ch.Query do
+  @dialyzer :no_improper_lists
   alias Ch.{Query, Result, RowBinary}
 
   @spec parse(Query.t(), [Ch.query_option()]) :: Query.t()
@@ -110,7 +142,7 @@ defimpl DBConnection.Query, for: Ch.Query do
     {_query_params = [], headers(opts), body}
   end
 
-  def encode(%Query{command: :insert, statement: statement}, params, opts) do
+  def encode(%Query{command: :insert, statement: statement} = query, params, opts) do
     cond do
       names = Keyword.get(opts, :names) ->
         types = Keyword.fetch!(opts, :types)
@@ -123,16 +155,97 @@ defimpl DBConnection.Query, for: Ch.Query do
         data = RowBinary.encode_rows(params, types)
         {_query_params = [], headers(opts), [statement, ?\n | data]}
 
+      # INSERT ... SELECT with parameters
+      multipart?(query, params) ->
+        {content_type, body} = multipart(statement, params)
+        {_no_query_params = [], [content_type | headers(opts)], body}
+
       true ->
         {query_params(params), headers(opts), statement}
     end
   end
 
-  def encode(%Query{statement: statement}, params, opts) do
+  def encode(%Query{statement: statement} = query, params, opts) do
     types = Keyword.get(opts, :types)
     default_format = if types, do: "RowBinary", else: "RowBinaryWithNamesAndTypes"
     format = Keyword.get(opts, :format) || default_format
-    {query_params(params), [{"x-clickhouse-format", format} | headers(opts)], statement}
+    headers = [{"x-clickhouse-format", format} | headers(opts)]
+
+    # Without parameters the form would only hold the statement, which
+    # ClickHouse caps at `http_max_field_value_size` there but not in the body.
+    if multipart?(query, params) do
+      {content_type, body} = multipart(statement, params)
+      {_no_query_params = [], [content_type | headers], body}
+    else
+      {query_params(params), headers, statement}
+    end
+  end
+
+  defp multipart?(%Query{multipart: multipart}, params) do
+    multipart and params != [] and params != %{}
+  end
+
+  defp multipart(statement, params) do
+    boundary = "ChFormBoundary" <> Base.url_encode64(:crypto.strong_rand_bytes(24))
+    enc_boundary = "--#{boundary}\r\n"
+    multipart = multipart_params(params, enc_boundary)
+    multipart = add_multipart_part(multipart, "query", statement, enc_boundary)
+
+    {{"content-type", "multipart/form-data; boundary=\"#{boundary}\""},
+     [multipart | "--#{boundary}--\r\n"]}
+  end
+
+  defp multipart_params(params, boundary) when is_map(params) do
+    multipart_named_params(Map.to_list(params), boundary, [])
+  end
+
+  defp multipart_params(params, boundary) when is_list(params) do
+    multipart_positional_params(params, 0, boundary, [])
+  end
+
+  defp multipart_named_params([{name, value} | params], boundary, acc) do
+    acc =
+      add_multipart_part(
+        acc,
+        "param_" <> URI.encode_www_form(to_string(name)),
+        encode_param(value),
+        boundary
+      )
+
+    multipart_named_params(params, boundary, acc)
+  end
+
+  defp multipart_named_params([], _boundary, acc), do: acc
+
+  defp multipart_positional_params([value | params], idx, boundary, acc) do
+    acc =
+      add_multipart_part(
+        acc,
+        "param_$" <> Integer.to_string(idx),
+        encode_param(value),
+        boundary
+      )
+
+    multipart_positional_params(params, idx + 1, boundary, acc)
+  end
+
+  defp multipart_positional_params([], _idx, _boundary, acc), do: acc
+
+  @compile inline: [add_multipart_part: 4]
+  defp add_multipart_part(multipart, name, value, boundary) do
+    part = [
+      boundary,
+      "content-disposition: form-data; name=\"",
+      name,
+      "\"\r\n\r\n",
+      value,
+      "\r\n"
+    ]
+
+    case multipart do
+      [] -> part
+      _ -> [multipart | part]
+    end
   end
 
   defp format_row_binary?(statement) when is_binary(statement) do
